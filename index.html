@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>heat it — WebUSB</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 16px/1.5 -apple-system, system-ui, sans-serif; background:#111; color:#eee;
+         margin:0; display:flex; min-height:100vh; align-items:center; justify-content:center; }
+  .card { width:min(420px,92vw); background:#1b1b1d; border:1px solid #2c2c30; border-radius:16px;
+          padding:24px; box-shadow:0 10px 40px #0008; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:#888; font-size:13px; margin-bottom:18px; }
+  button { font:inherit; border:0; border-radius:10px; padding:10px 14px; cursor:pointer; }
+  .primary { background:#e8531f; color:#fff; width:100%; font-weight:600; }
+  .primary:disabled { background:#444; cursor:not-allowed; }
+  .row { display:flex; gap:8px; margin:10px 0; }
+  .row span { align-self:center; color:#999; font-size:13px; width:46px; }
+  .seg button { flex:1; background:#2a2a2e; color:#ddd; }
+  .seg button.on { background:#3a6df0; color:#fff; }
+  .gauge { text-align:center; margin:18px 0 8px; }
+  .temp { font-size:52px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .temp small { font-size:20px; color:#888; }
+  .bar { height:8px; background:#2a2a2e; border-radius:4px; overflow:hidden; margin-top:8px; }
+  .bar i { display:block; height:100%; width:0; background:linear-gradient(90deg,#3a6df0,#e8531f); transition:width .3s; }
+  #log { margin-top:14px; font:12px/1.45 ui-monospace,monospace; color:#7a7; white-space:pre-wrap;
+         max-height:120px; overflow:auto; background:#0d0d0e; border-radius:8px; padding:10px; }
+  .warn { color:#e8a01f; font-size:12px; margin-top:10px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>heat it — WebUSB control</h1>
+  <div class="sub" id="dev">not connected</div>
+
+  <button class="primary" id="connect">Connect dongle</button>
+
+  <div class="row seg" id="temp"><span>temp</span>
+    <button data-v="0" class="on">0</button><button data-v="1">1</button>
+    <button data-v="2">2</button><button data-v="3">3</button></div>
+  <div class="row seg" id="time"><span>time</span>
+    <button data-v="0" class="on">0</button><button data-v="1">1</button>
+    <button data-v="2">2</button></div>
+
+  <div class="gauge">
+    <div class="temp"><span id="t">--</span><small>°C</small></div>
+    <div class="bar"><i id="bar"></i></div>
+  </div>
+
+  <button class="primary" id="heat" disabled>Hold to heat</button>
+  <div class="warn">Press the metal tip to skin. Release to stop.</div>
+  <div id="log"></div>
+</div>
+
+<script>
+const VID=0x32F9, PID=0x0001, EP_OUT=2, EP_IN=2, IFACE=0;
+const ID={APPROVAL:0x0F, ARM:0x0C, HEAT:0x08, STATUS:0x02}, ACK=0xF0, NACK=0xF1;
+let dev=null, polling=false, sel={temp:0,time:0};
+const $=id=>document.getElementById(id);
+const log=m=>{ $("log").textContent += m+"\n"; $("log").scrollTop=1e9; };
+const ck=b=>{ b=[...b]; b.push(b.reduce((a,x)=>a+x,0)&0xFF); return b; };
+function frame(body){ const r=[0xFF,...body]; while(r.length<12) r.push(0); return new Uint8Array(r); }
+
+async function tx(body){
+  await dev.transferOut(EP_OUT, frame(body));
+  const res = await dev.transferIn(EP_IN, 64);
+  return new Uint8Array(res.data.buffer);
+}
+const hx=a=>[...a].map(x=>x.toString(16).padStart(2,"0")).join(" ");
+
+function token(serial){
+  const ts=serial.slice(0,12);            // deviceTimestamp
+  const t=[]; for(let i=0;i<6;i++) t.push(ts.charCodeAt(11-i*2)&0xFF);
+  t.push(t.reduce((a,x)=>a+x,0)&0xFF); return t;
+}
+
+$("connect").onclick=async()=>{
+  try{
+    dev = await navigator.usb.requestDevice({filters:[{vendorId:VID,productId:PID}]});
+    await dev.open();
+    // pick the "USB Interface" config (the non-iAP one)
+    let cfgVal=2;
+    for(const c of dev.configurations)
+      for(const i of c.interfaces)
+        for(const a of i.alternates)
+          if(a.interfaceName==="USB Interface") cfgVal=c.configurationValue;
+    await dev.selectConfiguration(cfgVal);
+    await dev.claimInterface(IFACE);
+    $("dev").textContent = `${dev.productName} — serial ${dev.serialNumber}`;
+    $("heat").disabled=false;
+    log("connected, config "+cfgVal);
+    pollOnce();
+  }catch(e){ log("connect error: "+e.message); }
+};
+
+async function pollOnce(){
+  const r=await tx(ck([ID.STATUS]));
+  if(r[1]===0x00){ const c=((r[2]<<8)|r[3])/10; $("t").textContent=c.toFixed(1);
+    $("bar").style.width=Math.max(0,Math.min(100,(c-35)/(53-35)*100))+"%"; }
+}
+
+async function startHeat(){
+  let r=await tx(ck([ID.APPROVAL,...token(dev.serialNumber),0x10]));
+  if(r[1]!==ACK){ log("approval rejected "+hx(r.slice(0,4))); return false; }
+  r=await tx(ck([ID.ARM]));
+  if(r[1]!==ACK){ log("arm rejected"); return false; }
+  r=await tx(ck([ID.HEAT, sel.temp, sel.time]));
+  if(r[1]===NACK){ log("heat NACK"); return false; }
+  log(`heating temp=${sel.temp} time=${sel.time}`); return true;
+}
+
+async function loop(){ while(polling){ await pollOnce(); await new Promise(r=>setTimeout(r,400)); } }
+
+$("heat").onpointerdown=async()=>{ if(!dev) return; polling=true; if(await startHeat()) loop(); };
+$("heat").onpointerup=async()=>{ polling=false; if(dev){ await tx(ck([ID.ARM])); log("stopped"); pollOnce(); } };
+$("heat").onpointerleave=$("heat").onpointerup;
+
+for(const grp of ["temp","time"])
+  $(grp).querySelectorAll("button").forEach(b=>b.onclick=()=>{
+    sel[grp]=+b.dataset.v;
+    $(grp).querySelectorAll("button").forEach(x=>x.classList.remove("on"));
+    b.classList.add("on"); });
+</script>
+</body>
+</html>
